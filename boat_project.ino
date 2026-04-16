@@ -1,19 +1,20 @@
 #include <WiFi.h>
 #include <ArduinoWebsockets.h>
 #include <ArduinoJson.h>
+#include <ESP32Servo.h> // Bắt buộc cài đặt thư viện ESP32Servo
 
 // --- CẤU HÌNH WIFI & IP SERVER ---
 const char* ssid = "BOAT";
 const char* password = "12345678";
 const char* ws_url = "ws://your.ip";
 
-// Chân DRV8871
-const int L_IN1 = 12; const int L_IN2 = 13;
-const int R_IN1 = 26; const int R_IN2 = 27;
+// --- CẤU HÌNH CHÂN CHÓ ESP32 ---
+const int ESC_PIN = 12;   // Chân tín hiệu nối vào ESC (Motor chính)
+const int SERVO_PIN = 13; // Chân tín hiệu nối vào Servo (Bánh lái)
 
-// PWM Configuration for ESP32
-const int PWM_FREQ = 5000;
-const int PWM_RESOLUTION = 8;
+// Khởi tạo đối tượng Servo
+Servo esc;
+Servo rudder;
 
 unsigned long lastMsg = 0;
 int lx = 0; // Bẻ lái (-100 đến +100)
@@ -22,49 +23,6 @@ int r2 = 0; // Tiến (0-100)
 
 using namespace websockets;
 WebsocketsClient client;
-
-// Hàm điều khiển motor với steering
-void drive(int speed, int steering, bool forward, bool backward) {
-    if (speed == 0 && !forward && !backward) {
-        // Dừng hẳn
-        ledcWrite(L_IN1, 0);
-        ledcWrite(L_IN2, 0);
-        ledcWrite(R_IN1, 0);
-        ledcWrite(R_IN2, 0);
-        return;
-    }
-
-    // Tính toán tốc độ cho mỗi bánh dựa trên steering
-    // steering: -100 (rẽ trái max) đến +100 (rẽ phải max)
-    int leftSpeed = speed;
-    int rightSpeed = speed;
-
-    if (steering < 0) {
-        // Rẽ trái: giảm tốc bánh trái
-        leftSpeed = speed * (100 + steering) / 100;
-    } else if (steering > 0) {
-        // Rẽ phải: giảm tốc bánh phải
-        rightSpeed = speed * (100 - steering) / 100;
-    }
-
-    // Đảm bảo giá trị trong khoảng 0-255
-    leftSpeed = constrain(leftSpeed, 0, 255);
-    rightSpeed = constrain(rightSpeed, 0, 255);
-
-    if (forward) {
-        // Tiến
-        ledcWrite(L_IN1, leftSpeed);
-        ledcWrite(L_IN2, 0);
-        ledcWrite(R_IN1, rightSpeed);
-        ledcWrite(R_IN2, 0);
-    } else if (backward) {
-        // Lùi
-        ledcWrite(L_IN1, 0);
-        ledcWrite(L_IN2, leftSpeed);
-        ledcWrite(R_IN1, 0);
-        ledcWrite(R_IN2, rightSpeed);
-    }
-}
 
 void onMessageCallback(WebsocketsMessage message) {
     StaticJsonDocument<256> doc;
@@ -87,50 +45,58 @@ void onMessageCallback(WebsocketsMessage message) {
 }
 
 void executeControl() {
-    // Failsafe: Nếu mất kết nối > 0.5s thì dừng xe
+    // Failsafe: Nếu mất kết nối > 0.5s thì dừng tàu và trả lái về giữa
     if (millis() - lastMsg > 500) {
-        drive(0, 0, false, false);
+        esc.writeMicroseconds(1500);    // 1500us là tín hiệu DỪNG cho ESC
+        rudder.writeMicroseconds(1500); // 1500us là góc GIỮA (90 độ) cho Servo
         return;
     }
 
-    int speed = 0;
-    bool forward = false;
-    bool backward = false;
-
+    // --- XỬ LÝ ĐỘNG CƠ CHÍNH (ESC) ---
+    int escValue = 1500; // Mặc định là dừng
+    
     // Ưu tiên R2 (Tiến), nếu không bấm R2 thì mới xét L2 (Lùi)
     if (r2 > 5) { // Ngưỡng chống nhiễu nhẹ (5%)
-        speed = map(r2, 0, 100, 0, 255);
-        forward = true;
+        // Map tín hiệu Tiến (0-100) sang dải xung (1500-2000us)
+        escValue = map(r2, 0, 100, 1500, 2000); 
     } else if (l2 > 5) {
-        speed = map(l2, 0, 100, 0, 255);
-        backward = true;
+        // Map tín hiệu Lùi (0-100) sang dải xung (1500-1000us)
+        escValue = map(l2, 0, 100, 1500, 1000); 
     }
+    esc.writeMicroseconds(escValue);
 
-    drive(speed, lx, forward, backward);
-}
-
-void setupPWM() {
-    // Cấu hình PWM cho ESP32 (Core 3.x API)
-    // ledcAttach(pin, freq, resolution) returns channel number
-    ledcAttach(L_IN1, PWM_FREQ, PWM_RESOLUTION);
-    ledcAttach(L_IN2, PWM_FREQ, PWM_RESOLUTION);
-    ledcAttach(R_IN1, PWM_FREQ, PWM_RESOLUTION);
-    ledcAttach(R_IN2, PWM_FREQ, PWM_RESOLUTION);
-
-    Serial.println("PWM channels configured!");
+    // --- XỬ LÝ BÁNH LÁI (SERVO) ---
+    // Map tín hiệu bẻ lái (-100 đến 100) sang dải xung Servo (1000-2000us)
+    // Nếu bạn muốn đảo chiều bẻ lái, đổi chỗ 1000 và 2000 ở hàm map dưới đây.
+    int servoValue = map(lx, -100, 100, 1000, 2000);
+    rudder.writeMicroseconds(servoValue);
 }
 
 void setup() {
     Serial.begin(115200);
-    Serial.println("\n=== BOAT CONTROL SYSTEM ===");
+    Serial.println("\n=== BOAT CONTROL SYSTEM (ESC & SERVO) ===");
 
-    // Cấu hình PWM
-    setupPWM();
+    // --- CẤU HÌNH ESP32 SERVO ---
+    // Phân bổ timer cho PWM (bắt buộc cho ESP32)
+    ESP32PWM::allocateTimer(0);
+    ESP32PWM::allocateTimer(1);
+    ESP32PWM::allocateTimer(2);
+    ESP32PWM::allocateTimer(3);
+    
+    // Đặt tần số 50Hz chuẩn cho ESC và Servo RC
+    esc.setPeriodHertz(50);
+    rudder.setPeriodHertz(50);
+    
+    // Đính kèm chân và thiết lập giới hạn vi giây (1000us - 2000us)
+    esc.attach(ESC_PIN, 1000, 2000);
+    rudder.attach(SERVO_PIN, 1000, 2000);
 
-    // Dừng motor ban đầu
-    drive(0, 0, false, false);
+    // Setup ban đầu: Gửi tín hiệu 1500us để "Arm" (khởi động) ESC và giữ thẳng lái
+    esc.writeMicroseconds(1500);
+    rudder.writeMicroseconds(1500);
+    delay(2000); // Đợi ESC nhận tín hiệu khởi động
 
-    // Kết nối WiFi
+    // --- KẾT NỐI WIFI ---
     Serial.print("Connecting to WiFi");
     WiFi.begin(ssid, password);
     
@@ -149,7 +115,7 @@ void setup() {
         Serial.println("\n❌ WiFi Connection Failed!");
     }
 
-    // Kết nối WebSocket
+    // --- KẾT NỐI WEBSOCKET ---
     client.onMessage(onMessageCallback);
     
     if (client.connect(ws_url)) {
@@ -163,6 +129,8 @@ void loop() {
     // Kiểm tra kết nối WiFi
     if (WiFi.status() != WL_CONNECTED) {
         Serial.println("⚠️ WiFi disconnected! Attempting reconnect...");
+        // Failsafe ngắt động cơ khi rớt WiFi
+        esc.writeMicroseconds(1500); 
         WiFi.reconnect();
         delay(1000);
         return;
